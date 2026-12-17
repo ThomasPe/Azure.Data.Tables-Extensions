@@ -23,12 +23,15 @@ public sealed class CsvImportOptions
     public TableTransactionActionType TransactionActionType { get; set; } = TableTransactionActionType.Add;
 
     /// <summary>
-    /// Gets or sets a value indicating whether unannotated property values should have their EDM type inferred
-    /// (<c>Boolean</c>, <c>Guid</c>, <c>DateTime</c>, <c>Int32</c>, <c>Int64</c>, <c>Double</c>, or <c>String</c>).
+    /// Gets or sets a value indicating whether unannotated property values should have their EDM type inferred per cell
+    /// (<c>Boolean</c>, hyphenated <c>Guid</c>, ISO-8601 <c>DateTime</c> at or after <c>1601-01-01T00:00:00Z</c>,
+    /// lossless <c>Int32</c>/<c>Int64</c>, <c>Double</c>, or <c>String</c>).
     /// Explicit <c>@type</c>/<c>@odata.type</c> annotations and types carried forward from earlier annotated rows always take precedence.
-    /// Defaults to <see langword="true"/>.
+    /// Because inference runs per cell while streaming, an unannotated column with mixed formats (for example <c>3</c> and <c>2.5</c>)
+    /// can produce mixed EDM types; use <c>@type</c> annotations when consistent column types are required.
+    /// Defaults to <see langword="false"/>.
     /// </summary>
-    public bool InferTypes { get; set; } = true;
+    public bool InferTypes { get; set; }
 
     /// <summary>
     /// Gets or sets a value indicating whether leading and trailing whitespace around unquoted CSV fields should be trimmed.

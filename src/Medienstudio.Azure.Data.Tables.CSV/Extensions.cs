@@ -5,6 +5,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -26,9 +27,10 @@ public static partial class Extensions
     const int MAX_TABLE_STRING_PROPERTY_SIZE = 64 * 1024;
     const int MAX_BATCH_SIZE = 100;
     static readonly string[] SYSTEM_PROPERTIES = ["PartitionKey", "RowKey", "Timestamp"];
+    private static readonly DateTime MinAzureTableDateTimeUtc = new(1601, 1, 1, 0, 0, 0, DateTimeKind.Utc);
     private static readonly ILogger NullLogger = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
 
-    [GeneratedRegex(@"^[\{\(]?[0-9A-Fa-f]{8}-?(?:[0-9A-Fa-f]{4}-?){3}[0-9A-Fa-f]{12}[\)\}]?$")]
+    [GeneratedRegex(@"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")]
     private static partial Regex GuidPattern();
 
     [GeneratedRegex(@"^\d{4}-[01]\d-[0-3]\dT[0-2]\d:[0-5]\d:[0-5]\d(?:\.\d+)?(?:[+-][0-2]\d:[0-5]\d|Z)$")]
@@ -37,7 +39,7 @@ public static partial class Extensions
     [GeneratedRegex(@"^[+-]?\d+$")]
     private static partial Regex IntegerPattern();
 
-    [GeneratedRegex(@"^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$")]
+    [GeneratedRegex(@"^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$")]
     private static partial Regex DoublePattern();
 
     private static class LogEvents
@@ -89,6 +91,7 @@ public static partial class Extensions
     /// <param name="options">Options controlling CSV formatting and included columns.</param>
     /// <param name="logger">Optional logger.</param>
     /// <returns>A task representing the asynchronous export operation.</returns>
+    [OverloadResolutionPriority(-1)]
     public static async Task ExportCSVAsync(this TableClient tableClient, TextWriter writer, CsvExportOptions options, ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -271,6 +274,7 @@ public static partial class Extensions
     /// <param name="logger">Optional logger.</param>
     /// <returns>A task representing the asynchronous export operation.</returns>
     /// <remarks>Use this method only when the table fits comfortably in memory. It queries the table once and buffers every entity before writing.</remarks>
+    [OverloadResolutionPriority(-1)]
     public static async Task ExportCSVInMemoryAsync(this TableClient tableClient, TextWriter writer, CsvExportOptions options, ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -327,6 +331,7 @@ public static partial class Extensions
     /// <param name="logger">Optional logger.</param>
     /// <returns>A task representing the asynchronous export operation.</returns>
     /// <exception cref="InvalidOperationException">An entity contains a property that is absent from <paramref name="schema"/>.</exception>
+    [OverloadResolutionPriority(-1)]
     public static async Task ExportCSVAsync(this TableClient tableClient, TextWriter writer, CsvExportSchema schema, CsvExportOptions options, ILogger? logger = null)
     {
         logger ??= NullLogger;
@@ -339,6 +344,9 @@ public static partial class Extensions
 
         List<string> keys = CreateCSVKeys(schema, options);
         HashSet<string> schemaProperties = schema.Properties.ToHashSet(StringComparer.Ordinal);
+        Dictionary<string, string>? lastWrittenPropertyTypes = options.TypeAnnotations == CsvTypeAnnotations.First
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : null;
         int rowsWritten = 0;
 
         using CsvWriter csv = CreateCSVWriter(writer, options);
@@ -346,7 +354,7 @@ public static partial class Extensions
 
         await foreach (TableEntity row in tableClient.QueryAsync<TableEntity>())
         {
-            WriteCSVRow(csv, keys, schemaProperties, row, options, isFirstRow: rowsWritten == 0);
+            WriteCSVRow(csv, keys, schemaProperties, row, options, lastWrittenPropertyTypes);
             rowsWritten++;
         }
 
@@ -383,15 +391,16 @@ public static partial class Extensions
     {
         List<string> keys = CreateCSVKeys(schema, options);
         HashSet<string> schemaProperties = schema.Properties.ToHashSet(StringComparer.Ordinal);
+        Dictionary<string, string>? lastWrittenPropertyTypes = options.TypeAnnotations == CsvTypeAnnotations.First
+            ? new Dictionary<string, string>(StringComparer.Ordinal)
+            : null;
 
         using CsvWriter csv = CreateCSVWriter(writer, options);
         WriteCSVHeader(csv, keys);
 
-        bool isFirstRow = true;
         foreach (TableEntity row in rows)
         {
-            WriteCSVRow(csv, keys, schemaProperties, row, options, isFirstRow);
-            isFirstRow = false;
+            WriteCSVRow(csv, keys, schemaProperties, row, options, lastWrittenPropertyTypes);
         }
 
         csv.Flush();
@@ -464,7 +473,7 @@ public static partial class Extensions
         HashSet<string> schemaProperties,
         TableEntity row,
         CsvExportOptions options,
-        bool isFirstRow)
+        Dictionary<string, string>? lastWrittenPropertyTypes)
     {
         foreach (KeyValuePair<string, object> property in row)
         {
@@ -484,12 +493,34 @@ public static partial class Extensions
             else if (key.EndsWith(TYPE_SUFFIX, StringComparison.Ordinal))
             {
                 // write the type of the property according to the configured annotation mode
-                bool writeType = options.TypeAnnotations == CsvTypeAnnotations.All
-                    || (options.TypeAnnotations == CsvTypeAnnotations.First && isFirstRow);
-
-                if (writeType && row.TryGetValue(key[..^TYPE_SUFFIX.Length], out object? typedValue))
+                string propertyName = key[..^TYPE_SUFFIX.Length];
+                if (row.TryGetValue(propertyName, out object? typedValue) && typedValue is not null)
                 {
-                    csv.WriteField(typedValue.GetPropertyTypeName());
+                    string typeName = typedValue.GetPropertyTypeName();
+                    bool writeType;
+
+                    if (options.TypeAnnotations == CsvTypeAnnotations.All)
+                    {
+                        writeType = true;
+                    }
+                    else if (options.TypeAnnotations == CsvTypeAnnotations.First)
+                    {
+                        bool isEmptyStringOrBinary = typedValue is string { Length: 0 } or byte[] { Length: 0 };
+                        bool isFirstOrChanged = !lastWrittenPropertyTypes!.TryGetValue(propertyName, out string? previousType)
+                            || !string.Equals(previousType, typeName, StringComparison.Ordinal);
+
+                        writeType = isFirstOrChanged || isEmptyStringOrBinary;
+                        if (isFirstOrChanged)
+                        {
+                            lastWrittenPropertyTypes[propertyName] = typeName;
+                        }
+                    }
+                    else
+                    {
+                        writeType = false;
+                    }
+
+                    csv.WriteField(writeType ? typeName : "");
                 }
                 else
                 {
@@ -557,6 +588,7 @@ public static partial class Extensions
     /// <param name="options">Options controlling CSV parsing, type inference, and table write behavior.</param>
     /// <param name="logger">Optional logger.</param>
     /// <returns>A task representing the asynchronous import operation.</returns>
+    [OverloadResolutionPriority(-1)]
     public static async Task ImportCSVAsync(this TableClient tableClient, TextReader reader, CsvImportOptions options, ILogger? logger = null)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -582,7 +614,6 @@ public static partial class Extensions
 
         csv.ReadHeader();
         List<TableEntity> entities = [];
-        int batchCounter = 0;
         int rowIndex = 1;
         int importedCount = 0;
 
@@ -622,9 +653,9 @@ public static partial class Extensions
         while (csv.Read())
         {
             rowIndex++;
-            batchCounter++;
             // loop through fields while index is not out of bounds
             TableEntity entity = [];
+            bool hasAnyNonEmptyField = false;
             int i = 0;
             while (csv.TryGetField(i, out string? field))
             {
@@ -634,6 +665,10 @@ public static partial class Extensions
                     throw new InvalidDataException($"CSV import failed because the header for column index {i} is missing at row {rowIndex}.");
                 }
                 string label = csv.HeaderRecord[i];
+                if (!string.IsNullOrEmpty(field))
+                {
+                    hasAnyNonEmptyField = true;
+                }
 
                 if (SYSTEM_PROPERTIES.Contains(label))
                 {
@@ -680,24 +715,36 @@ public static partial class Extensions
                     bool hasValue = !string.IsNullOrEmpty(field);
                     if (hasValue || explicitType is "String" or "Binary")
                     {
-                        string? resolvedType = explicitType;
-                        if (resolvedType is null && hasValue)
+                        object value;
+                        if (explicitType is not null)
                         {
-                            if (!rememberedColumnTypes.TryGetValue(label, out resolvedType) && options.InferTypes)
+                            try
                             {
-                                resolvedType = InferEdmType(field!);
+                                value = CoerceType(explicitType, field ?? string.Empty);
+                            }
+                            catch (Exception ex) when (ex is FormatException or InvalidOperationException or OverflowException)
+                            {
+                                logger.LogWarning(LogEvents.CsvImportTypeCoercionFailed, ex, "CSV import failed for table {TableName}: type coercion error at row {RowIndex}, column {ColumnName}, declared type {DeclaredType}.", tableClient.Name, rowIndex, label, explicitType);
+                                throw new InvalidDataException($"CSV import failed at row {rowIndex}, column '{label}', declared type '{explicitType}'.", ex);
                             }
                         }
-
-                        object value;
-                        try
+                        else if (rememberedColumnTypes.TryGetValue(label, out string? carriedType))
                         {
-                            value = CoerceType(resolvedType, field ?? string.Empty);
+                            try
+                            {
+                                value = CoerceType(carriedType, field!);
+                            }
+                            catch (Exception ex) when (ex is FormatException or InvalidOperationException or OverflowException)
+                            {
+                                // A carried-forward type from an earlier row may not match mixed-type cells in later rows.
+                                string fallbackType = options.InferTypes ? InferEdmType(field!) : "String";
+                                value = CoerceType(fallbackType, field!);
+                            }
                         }
-                        catch (Exception ex) when (ex is FormatException or InvalidOperationException or OverflowException)
+                        else
                         {
-                            logger.LogWarning(LogEvents.CsvImportTypeCoercionFailed, ex, "CSV import failed for table {TableName}: type coercion error at row {RowIndex}, column {ColumnName}, declared type {DeclaredType}.", tableClient.Name, rowIndex, label, resolvedType ?? "String");
-                            throw new InvalidDataException($"CSV import failed at row {rowIndex}, column '{label}', declared type '{resolvedType ?? "String"}'.", ex);
+                            string inferredType = options.InferTypes ? InferEdmType(field!) : "String";
+                            value = CoerceType(inferredType, field!);
                         }
 
                         try
@@ -721,16 +768,21 @@ public static partial class Extensions
 
                 i++;
             }
+
+            if (!hasAnyNonEmptyField)
+            {
+                continue;
+            }
+
             entities.Add(entity);
 
-            if (batchCounter == MAX_BATCH_SIZE)
+            if (entities.Count == MAX_BATCH_SIZE)
             {
                 logger.LogDebug(LogEvents.CsvImportBatchSubmitting, "Submitting CSV import batch for table {TableName}. Batch entity count: {BatchEntityCount}.", tableClient.Name, entities.Count);
                 await SubmitImportBatchAsync(tableClient, entities, options.TransactionActionType).ConfigureAwait(false);
                 logger.LogDebug(LogEvents.CsvImportBatchSubmitted, "Submitted CSV import batch for table {TableName}. Batch entity count: {BatchEntityCount}.", tableClient.Name, entities.Count);
                 importedCount += entities.Count;
                 entities = [];
-                batchCounter = 0;
             }
         }
         if (entities.Count > 0)
@@ -749,6 +801,23 @@ public static partial class Extensions
         List<TableEntity> entities,
         TableTransactionActionType transactionActionType)
     {
+        bool isAdd = transactionActionType == TableTransactionActionType.Add;
+        bool requiresETag = transactionActionType is TableTransactionActionType.UpdateMerge
+            or TableTransactionActionType.UpdateReplace;
+
+        if (isAdd)
+        {
+            HashSet<(string? PartitionKey, string? RowKey)> batchKeys = [];
+            foreach (TableEntity entity in entities)
+            {
+                if (!batchKeys.Add((entity.PartitionKey, entity.RowKey)))
+                {
+                    throw new InvalidDataException(
+                        $"CSV import failed because duplicate PartitionKey '{entity.PartitionKey}' and RowKey '{entity.RowKey}' appeared in the same Add batch.");
+                }
+            }
+        }
+
         foreach (IGrouping<string, TableEntity> partition in entities.GroupBy(entity => entity.PartitionKey))
         {
             List<TableTransactionAction> actions = [];
@@ -756,15 +825,22 @@ public static partial class Extensions
 
             foreach (TableEntity entity in partition)
             {
-                if (actions.Count == MAX_BATCH_SIZE || !seenRowKeys.Add(entity.RowKey))
+                bool isDuplicateRowKey = !isAdd && !seenRowKeys.Add(entity.RowKey);
+                if (actions.Count == MAX_BATCH_SIZE || isDuplicateRowKey)
                 {
                     await tableClient.SubmitTransactionAsync(actions).ConfigureAwait(false);
                     actions = [];
                     seenRowKeys.Clear();
-                    seenRowKeys.Add(entity.RowKey);
+                    if (!isAdd)
+                    {
+                        seenRowKeys.Add(entity.RowKey);
+                    }
                 }
 
-                actions.Add(new TableTransactionAction(transactionActionType, entity));
+                TableTransactionAction action = requiresETag
+                    ? new TableTransactionAction(transactionActionType, entity, global::Azure.ETag.All)
+                    : new TableTransactionAction(transactionActionType, entity);
+                actions.Add(action);
             }
 
             if (actions.Count > 0)
@@ -833,22 +909,30 @@ public static partial class Extensions
         }
 
         if (DateTimePattern().IsMatch(trimmed) &&
-            DateTimeOffset.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out _))
+            DateTimeOffset.TryParse(trimmed, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out DateTimeOffset dateTimeOffset) &&
+            dateTimeOffset.UtcDateTime >= MinAzureTableDateTimeUtc)
         {
             return "DateTime";
         }
 
         if (IntegerPattern().IsMatch(trimmed))
         {
-            if (int.TryParse(trimmed, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _))
+            if (int.TryParse(trimmed, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int intValue))
             {
-                return "Int32";
+                return string.Equals(intValue.ToString(CultureInfo.InvariantCulture), trimmed, StringComparison.Ordinal)
+                    ? "Int32"
+                    : "String";
             }
 
-            if (long.TryParse(trimmed, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _))
+            if (long.TryParse(trimmed, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long longValue))
             {
-                return "Int64";
+                return string.Equals(longValue.ToString(CultureInfo.InvariantCulture), trimmed, StringComparison.Ordinal)
+                    ? "Int64"
+                    : "String";
             }
+
+            // Do not fall through to Double for digit-only values exceeding Int64 range, which would lose precision.
+            return "String";
         }
 
         if ((trimmed.Equals("NaN", StringComparison.Ordinal) || DoublePattern().IsMatch(trimmed)) &&

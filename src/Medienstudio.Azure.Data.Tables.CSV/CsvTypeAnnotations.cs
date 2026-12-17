@@ -11,7 +11,8 @@ public enum CsvTypeAnnotations
     All = 0,
 
     /// <summary>
-    /// Export <c>@type</c> columns and populate the type annotation on the first entity row only, matching Azure Storage Explorer's default export behavior.
+    /// Export <c>@type</c> columns and populate the type annotation on the first row where each property appears,
+    /// whenever a property's EDM type changes, and for empty <c>String</c>/<c>Binary</c> values to preserve lossless round-trips.
     /// </summary>
     First = 1,
 

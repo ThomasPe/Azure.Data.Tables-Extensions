@@ -497,7 +497,7 @@ public class ExtensionTests
             "");
 
         using StringReader reader = new(csvContent);
-        await _tableClient.ImportCSVAsync(reader);
+        await _tableClient.ImportCSVAsync(reader, new CsvImportOptions { InferTypes = true });
 
         TableEntity row1 = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r1")).Value;
         Assert.AreEqual(42, row1.GetInt32("count"));
@@ -541,7 +541,7 @@ public class ExtensionTests
             "");
 
         using StringReader reader = new(csvContent);
-        await _tableClient.ImportCSVAsync(reader);
+        await _tableClient.ImportCSVAsync(reader, new CsvImportOptions { InferTypes = true });
 
         TableEntity entity = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r1")).Value;
         Assert.AreEqual(true, entity.GetBoolean("flag"));
@@ -560,15 +560,74 @@ public class ExtensionTests
     [TestMethod]
     public async Task TestImportAseNoTypeAnnotationsWithoutInference()
     {
-        const string csvContent = "PartitionKey,RowKey,flag,intVal,doubleVal\r\np1,r1,true,42,3.14\r\n";
+        const string csvContent = "PartitionKey,RowKey,flag,intVal,doubleVal,code,code@type\r\np1,r1,true,42,3.14,00123,\r\n";
         using StringReader reader = new(csvContent);
 
-        await _tableClient.ImportCSVAsync(reader, new CsvImportOptions { InferTypes = false });
+        // Default ImportCSVAsync preserves unannotated values as String for backwards compatibility
+        await _tableClient.ImportCSVAsync(reader);
 
         TableEntity entity = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r1")).Value;
         Assert.AreEqual("true", entity.GetString("flag"));
         Assert.AreEqual("42", entity.GetString("intVal"));
         Assert.AreEqual("3.14", entity.GetString("doubleVal"));
+        Assert.AreEqual("00123", entity.GetString("code"));
+    }
+
+    [TestMethod]
+    public async Task TestImportCarriedForwardTypeFallsBackOnMixedColumn()
+    {
+        const string csvContent = "PartitionKey,RowKey,count,count@type\r\np1,r1,42,Int32\r\np1,r2,abc,\r\np1,r3,99,\r\n";
+        using StringReader reader = new(csvContent);
+
+        await _tableClient.ImportCSVAsync(reader);
+
+        TableEntity row1 = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r1")).Value;
+        TableEntity row2 = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r2")).Value;
+        TableEntity row3 = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r3")).Value;
+        Assert.AreEqual(42, row1.GetInt32("count"));
+        Assert.AreEqual("abc", row2.GetString("count"));
+        Assert.AreEqual(99, row3.GetInt32("count"));
+    }
+
+    [TestMethod]
+    public async Task TestImportTypeInferencePreservesDataAndRespectsBounds()
+    {
+        string csvContent = string.Join("\r\n",
+            "PartitionKey,RowKey,zip,phone,hugeInt,md5,earlyDate,preMinDate,minDate,leadingZeroFloat,plusFloat",
+            "p1,r1,00123,+4915112345678,99999999999999999999,d41d8cd98f00b204e9800998ecf8427e,0001-01-01T00:00:00Z,1600-12-31T23:59:59Z,1601-01-01T00:00:00Z,001.5,+1.5",
+            "");
+
+        using StringReader reader = new(csvContent);
+        await _tableClient.ImportCSVAsync(reader, new CsvImportOptions { InferTypes = true });
+
+        TableEntity entity = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r1")).Value;
+        Assert.AreEqual("00123", entity.GetString("zip"));
+        Assert.AreEqual("+4915112345678", entity.GetString("phone"));
+        Assert.AreEqual("99999999999999999999", entity.GetString("hugeInt"));
+        Assert.AreEqual("d41d8cd98f00b204e9800998ecf8427e", entity.GetString("md5"));
+        Assert.AreEqual("0001-01-01T00:00:00Z", entity.GetString("earlyDate"));
+        Assert.AreEqual("1600-12-31T23:59:59Z", entity.GetString("preMinDate"));
+        Assert.AreEqual(new DateTimeOffset(1601, 1, 1, 0, 0, 0, TimeSpan.Zero), entity.GetDateTimeOffset("minDate"));
+        Assert.AreEqual("001.5", entity.GetString("leadingZeroFloat"));
+        Assert.AreEqual("+1.5", entity.GetString("plusFloat"));
+    }
+
+    [TestMethod]
+    public async Task TestLegacyNullLoggerOverloadsAreUnambiguous()
+    {
+        const string csvContent = "PartitionKey,RowKey,value,value@type\r\np1,r1,hello,String\r\n";
+        using StringReader reader = new(csvContent);
+
+        await _tableClient.ImportCSVAsync(reader, null);
+
+        CsvExportSchema schema = await _tableClient.GetCSVExportSchemaAsync();
+        using StringWriter inMemoryWriter = new(CultureInfo.InvariantCulture);
+        await _tableClient.ExportCSVInMemoryAsync(inMemoryWriter, null);
+
+        using StringWriter schemaWriter = new(CultureInfo.InvariantCulture);
+        await _tableClient.ExportCSVAsync(schemaWriter, schema, null);
+
+        Assert.AreEqual(inMemoryWriter.ToString(), schemaWriter.ToString());
     }
 
     [TestMethod]
@@ -685,6 +744,81 @@ public class ExtensionTests
     }
 
     [TestMethod]
+    public async Task TestExportFirstModeRoundTripsSparseMixedAndEmptyValues()
+    {
+        TableClient sourceTableClient = _tableServiceClient.GetTableClient(RandomTableName());
+        sourceTableClient.CreateIfNotExists();
+        string exported;
+        try
+        {
+            sourceTableClient.AddEntity(new TableEntity("p1", "r1")
+            {
+                ["count"] = 42,
+                ["comment"] = string.Empty,
+                ["bin"] = Array.Empty<byte>()
+            });
+            sourceTableClient.AddEntity(new TableEntity("p1", "r2")
+            {
+                ["count"] = "abc",
+                ["comment"] = string.Empty,
+                ["bin"] = Array.Empty<byte>(),
+                ["note"] = "true",
+                ["total"] = 5L
+            });
+            sourceTableClient.AddEntity(new TableEntity("p1", "r3")
+            {
+                ["count"] = "def",
+                ["note"] = "false",
+                ["total"] = 6L
+            });
+
+            CsvExportOptions exportOptions = new()
+            {
+                TypeAnnotations = CsvTypeAnnotations.First,
+                IncludeTimestamps = false
+            };
+
+            exported = await ExportToStringAsync(writer => sourceTableClient.ExportCSVAsync(writer, exportOptions));
+            string inMemoryExport = await ExportToStringAsync(writer => sourceTableClient.ExportCSVInMemoryAsync(writer, exportOptions));
+            Assert.AreEqual(exported, inMemoryExport);
+        }
+        finally
+        {
+            sourceTableClient.Delete();
+        }
+
+        string[] lines = exported.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.AreEqual("PartitionKey,RowKey,count,count@type,comment,comment@type,bin,bin@type,note,note@type,total,total@type", lines[0]);
+        Assert.AreEqual("p1,r1,42,Int32,,String,,Binary,,,,", lines[1]);
+        Assert.AreEqual("p1,r2,abc,String,,String,,Binary,true,String,5,Int64", lines[2]);
+        Assert.AreEqual("p1,r3,def,,,,,,false,,6,", lines[3]);
+
+        using StringReader reader = new(exported);
+        await _tableClient.ImportCSVAsync(reader);
+
+        TableEntity row1 = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r1")).Value;
+        Assert.AreEqual(42, row1.GetInt32("count"));
+        Assert.AreEqual(string.Empty, row1.GetString("comment"));
+        CollectionAssert.AreEqual(Array.Empty<byte>(), row1.GetBinary("bin"));
+        Assert.IsFalse(row1.ContainsKey("note"));
+        Assert.IsFalse(row1.ContainsKey("total"));
+
+        TableEntity row2 = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r2")).Value;
+        Assert.AreEqual("abc", row2.GetString("count"));
+        Assert.AreEqual(string.Empty, row2.GetString("comment"));
+        CollectionAssert.AreEqual(Array.Empty<byte>(), row2.GetBinary("bin"));
+        Assert.AreEqual("true", row2.GetString("note"));
+        Assert.AreEqual(5L, row2.GetInt64("total"));
+
+        TableEntity row3 = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r3")).Value;
+        Assert.AreEqual("def", row3.GetString("count"));
+        Assert.IsFalse(row3.ContainsKey("comment"));
+        Assert.IsFalse(row3.ContainsKey("bin"));
+        Assert.AreEqual("false", row3.GetString("note"));
+        Assert.AreEqual(6L, row3.GetInt64("total"));
+    }
+
+    [TestMethod]
     public async Task TestImportUpsertMergeAndUpsertReplace()
     {
         _tableClient.AddEntity(new TableEntity("p1", "r1")
@@ -714,6 +848,84 @@ public class ExtensionTests
         Assert.IsFalse(replaced.ContainsKey("existing"));
         Assert.IsFalse(replaced.ContainsKey("added"));
         Assert.AreEqual(3, replaced.GetInt32("value"));
+    }
+
+    [TestMethod]
+    public async Task TestImportUpdateMergeAndUpdateReplaceRequireExistingEntity()
+    {
+        _tableClient.AddEntity(new TableEntity("p1", "r1")
+        {
+            ["existing"] = "keep-me",
+            ["value"] = 1
+        });
+
+        const string updateMergeCsv = "PartitionKey,RowKey,value,value@type,added,added@type\r\np1,r1,2,Int32,new,String\r\n";
+        using (StringReader reader = new(updateMergeCsv))
+        {
+            await _tableClient.ImportCSVAsync(reader, new CsvImportOptions { TransactionActionType = TableTransactionActionType.UpdateMerge });
+        }
+
+        TableEntity merged = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r1")).Value;
+        Assert.AreEqual("keep-me", merged.GetString("existing"));
+        Assert.AreEqual(2, merged.GetInt32("value"));
+        Assert.AreEqual("new", merged.GetString("added"));
+
+        const string updateReplaceCsv = "PartitionKey,RowKey,value,value@type\r\np1,r1,3,Int32\r\n";
+        using (StringReader reader = new(updateReplaceCsv))
+        {
+            await _tableClient.ImportCSVAsync(reader, new CsvImportOptions { TransactionActionType = TableTransactionActionType.UpdateReplace });
+        }
+
+        TableEntity replaced = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r1")).Value;
+        Assert.IsFalse(replaced.ContainsKey("existing"));
+        Assert.IsFalse(replaced.ContainsKey("added"));
+        Assert.AreEqual(3, replaced.GetInt32("value"));
+
+        const string missingEntityCsv = "PartitionKey,RowKey,value,value@type\r\np1,missing,99,Int32\r\n";
+        using (StringReader reader = new(missingEntityCsv))
+        {
+            await Assert.ThrowsExceptionAsync<TableTransactionFailedException>(() =>
+                _tableClient.ImportCSVAsync(reader, new CsvImportOptions { TransactionActionType = TableTransactionActionType.UpdateMerge }));
+        }
+
+        using (StringReader reader = new(missingEntityCsv))
+        {
+            await Assert.ThrowsExceptionAsync<TableTransactionFailedException>(() =>
+                _tableClient.ImportCSVAsync(reader, new CsvImportOptions { TransactionActionType = TableTransactionActionType.UpdateReplace }));
+        }
+
+        global::Azure.NullableResponse<TableEntity> missing = await _tableClient.GetEntityIfExistsAsync<TableEntity>("p1", "missing");
+        Assert.IsFalse(missing.HasValue);
+    }
+
+    [TestMethod]
+    public async Task TestImportAddModeRejectsDuplicateRowKeyAtomically()
+    {
+        const string csvContent = "PartitionKey,RowKey,value,value@type\r\np1,r1,1,Int32\r\np1,r2,2,Int32\r\np1,r1,3,Int32\r\n";
+        using StringReader reader = new(csvContent);
+
+        await Assert.ThrowsExceptionAsync<InvalidDataException>(() => _tableClient.ImportCSVAsync(reader));
+
+        List<TableEntity> rows = await _tableClient.GetAllEntitiesAsync<TableEntity>();
+        Assert.AreEqual(0, rows.Count);
+    }
+
+    [TestMethod]
+    public async Task TestImportSkipsAllEmptyDelimiterOnlyRows()
+    {
+        const string csvContent = "PartitionKey,RowKey,value,value@type\r\np1,r1,hello,String\r\n,,,\r\n,,emptyKeys,String\r\n,,,\r\n";
+        using StringReader reader = new(csvContent);
+
+        await _tableClient.ImportCSVAsync(reader);
+
+        List<TableEntity> rows = await _tableClient.GetAllEntitiesAsync<TableEntity>();
+        Assert.AreEqual(2, rows.Count);
+
+        TableEntity regular = (await _tableClient.GetEntityAsync<TableEntity>("p1", "r1")).Value;
+        Assert.AreEqual("hello", regular.GetString("value"));
+
+        TableEntity emptyKeys = (await _tableClient.GetEntityAsync<TableEntity>(string.Empty, string.Empty)).Value;
+        Assert.AreEqual("emptyKeys", emptyKeys.GetString("value"));
     }
 
     [TestMethod]
