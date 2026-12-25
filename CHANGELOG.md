@@ -1,10 +1,22 @@
-
 # Change Log
 All notable changes to this project will be documented in this file.
  
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
  
+## [2.1.0](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/compare/v2.0.0...v2.1.0) (2026-12-24)
+
+
+### Features
+
+* **csv:** improve Azure Storage Explorer CSV import/export compatibility ([fd95903](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/commit/fd95903a97962b97cc0c70d7182134c628a42460))
+* **csv:** improve Azure Storage Explorer CSV import/export compatibility ([aa3acdf](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/commit/aa3acdf22aab4f07e8598ef0e5914069495570f6)), refs [#38](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/issues/38)
+
+
+### Bug Fixes
+
+* **csv:** address PR review feedback on update ETags, overload resolution, inference, and First mode ([61acd8f](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/commit/61acd8f0943196f932e5ae873de7c6cd1bb05a13))
+
 ## [2.0.0] - 2026-08-08
 
 ### Added
