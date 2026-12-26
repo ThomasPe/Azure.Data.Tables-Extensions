@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](http://semver.org/).
 
 ### Features
 
-* **csv:** improve Azure Storage Explorer CSV import/export compatibility ([fd95903](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/commit/fd95903a97962b97cc0c70d7182134c628a42460))
 * **csv:** improve Azure Storage Explorer CSV import/export compatibility ([aa3acdf](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/commit/aa3acdf22aab4f07e8598ef0e5914069495570f6)), refs [#38](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/issues/38)
 
 
