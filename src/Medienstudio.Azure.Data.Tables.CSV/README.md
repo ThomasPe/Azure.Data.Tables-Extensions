@@ -59,6 +59,29 @@ await tableClient.ExportCSVAsync(blobWriter);
 // Import all rows from a CSV file to the table
 using StreamReader reader = new("test.csv");
 await tableClient.ImportCSVAsync(reader);
+
+// Customize export/import options (e.g. Azure Storage Explorer defaults or semicolon delimiter)
+CsvExportOptions exportOptions = new()
+{
+    Delimiter = ";",
+    TypeAnnotations = CsvTypeAnnotations.First,
+    IncludeTimestamps = false
+};
+using StreamWriter aseWriter = File.CreateText("ase-export.csv");
+await tableClient.ExportCSVAsync(aseWriter, exportOptions);
+
+CsvImportOptions importOptions = new()
+{
+    Delimiter = ";",
+    TransactionActionType = TableTransactionActionType.UpsertMerge,
+    InferTypes = true,
+    TrimFields = true,
+    IgnoreTimestamps = true
+};
+using StreamReader aseReader = new("ase-export.csv");
+await tableClient.ImportCSVAsync(aseReader, importOptions);
 ```
 
 `ExportCSVAsync(writer)` discovers the table properties before streaming rows, so it queries the table twice. Reuse a `CsvExportSchema` for later one-query exports. If an entity contains a property outside the supplied schema, the export fails instead of omitting that column. A schema contains only custom table properties; system properties and `odata.etag` cannot be supplied. Store schemas in a separate metadata table; the helpers use a hash of the source table URI as the metadata partition key. `ExportCSVInMemoryAsync(writer)` queries the table once, but buffers every entity and should only be used when the table fits comfortably in memory.
+
+`ImportCSVAsync` supports Azure Storage Explorer exports using `All`, `First` (annotating the first occurrence of each property, type changes, and empty `String`/`Binary` values for lossless round-trips), and `None` annotation modes, `@type` and `@odata.type` headers, optional `Edm.` type prefixes, custom delimiters, empty `PartitionKey`/`RowKey` values, update/upsert transaction modes, and duplicate `RowKey` batch splitting for upsert/update modes. EDM type inference for unannotated cells is opt-in via `CsvImportOptions.InferTypes = true` and runs per cell while streaming (matching Azure Storage Explorer); use `@type` annotations (`All` or `First`) when uniform column types are required across mixed-format values.

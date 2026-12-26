@@ -2,7 +2,7 @@
 
 internal static class Helpers
 {
-    public static string GetPropertyTypeName(this object value)
+    public static string GetPropertyTypeName(this object? value)
     {
         if (value == null)
         {
