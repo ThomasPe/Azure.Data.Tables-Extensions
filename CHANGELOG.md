@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](http://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](http://semver.org/).
  
+## [2.1.1](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/compare/v2.1.0...v2.1.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* declare the MIT license in the NuGet packages ([85de863](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/commit/85de863e9db75c6845b78869e4e8174a9d05b304))
+
 ## [2.1.0](https://github.com/ThomasPe/Azure.Data.Tables-Extensions/compare/v2.0.0...v2.1.0) (2026-12-24)
 
 
