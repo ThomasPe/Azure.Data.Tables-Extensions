@@ -131,3 +131,5 @@ await tableClient.ExportJSONAsync(writer);
 using StreamReader reader = new("test.ndjson");
 await tableClient.ImportJSONAsync(reader);
 ```
+
+By default the import fails if a row already exists. To repeat an interrupted import, or to import into a table that already contains some of the rows, pass an upsert action: `await tableClient.ImportJSONAsync(reader, TableTransactionActionType.UpsertReplace);`.

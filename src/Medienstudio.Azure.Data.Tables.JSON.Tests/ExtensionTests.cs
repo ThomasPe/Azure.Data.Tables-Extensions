@@ -206,6 +206,188 @@ public class ExtensionTests
         Assert.IsFalse(entity.ContainsKey("emptyInt32"));
     }
 
+    [TestMethod]
+    public async Task TestNonFiniteDoublesRoundTrip()
+    {
+        // The SDK can't write these as numbers, other clients store them as annotated strings
+        TableEntity entity = new("partition", "non-finite")
+        {
+            { "nan", "NaN" },
+            { "nan@odata.type", "Edm.Double" },
+            { "positive", "Infinity" },
+            { "positive@odata.type", "Edm.Double" },
+            { "negative", "-Infinity" },
+            { "negative@odata.type", "Edm.Double" }
+        };
+        _tableClient.AddEntity(entity);
+
+        string export = await ExportToStringAsync(writer => _tableClient.ExportJSONAsync(writer));
+        JsonObject row = JsonNode.Parse(export)!.AsObject();
+        Assert.AreEqual("NaN", row["nan"]!.GetValue<string>());
+        Assert.AreEqual("Double", row["nan@type"]!.GetValue<string>());
+
+        _tableClient.DeleteEntity("partition", "non-finite");
+        await ImportAsync(export);
+
+        TableEntity imported = (await _tableClient.GetEntityAsync<TableEntity>("partition", "non-finite")).Value;
+        Assert.AreEqual(double.NaN, imported["nan"]);
+        Assert.AreEqual(double.PositiveInfinity, imported["positive"]);
+        Assert.AreEqual(double.NegativeInfinity, imported["negative"]);
+    }
+
+    [TestMethod]
+    [DataRow("", "row")]
+    [DataRow("partition", "")]
+    [DataRow("", "")]
+    public async Task TestEmptyKeysRoundTrip(string partitionKey, string rowKey)
+    {
+        _tableClient.AddEntity(new TableEntity(partitionKey, rowKey) { { "value", "kept" } });
+        string export = await ExportToStringAsync(writer => _tableClient.ExportJSONAsync(writer));
+        _tableClient.DeleteEntity(partitionKey, rowKey);
+
+        await ImportAsync(export);
+
+        TableEntity imported = (await _tableClient.GetEntityAsync<TableEntity>(partitionKey, rowKey)).Value;
+        Assert.AreEqual("kept", imported.GetString("value"));
+    }
+
+    [TestMethod]
+    public async Task TestImportInfersMissingTypes()
+    {
+        await ImportAsync("""{"PartitionKey":"partition","RowKey":"row","string":"5","true":true,"false":false,"int":5,"long":5000000000,"double":1.5,"wholeDouble":5.0,"exponent":5e2,"null":null}""");
+
+        TableEntity entity = (await _tableClient.GetEntityAsync<TableEntity>("partition", "row")).Value;
+        Assert.AreEqual("5", entity["string"]);
+        Assert.AreEqual(true, entity["true"]);
+        Assert.AreEqual(false, entity["false"]);
+        Assert.AreEqual(5, entity["int"]);
+        Assert.AreEqual(5000000000L, entity["long"]);
+        Assert.AreEqual(1.5, entity["double"]);
+        Assert.AreEqual(5.0, entity["wholeDouble"]);
+        Assert.AreEqual(500.0, entity["exponent"]);
+        Assert.IsFalse(entity.ContainsKey("null"));
+    }
+
+    [TestMethod]
+    public async Task TestImportAcceptsEdmTypeNames()
+    {
+        await ImportAsync("""{"PartitionKey":"partition","RowKey":"row","date":"2026-01-01T00:00:00Z","date@type":"Edm.DateTime","id":"3f2504e0-4f89-11d3-9a0c-0305e82c3301","id@type":"Edm.Guid"}""");
+
+        TableEntity entity = (await _tableClient.GetEntityAsync<TableEntity>("partition", "row")).Value;
+        Assert.AreEqual(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero), entity["date"]);
+        Assert.AreEqual(Guid.Parse("3f2504e0-4f89-11d3-9a0c-0305e82c3301"), entity["id"]);
+    }
+
+    [TestMethod]
+    [DataRow("""{"PartitionKey":"p","RowKey":"r","value":"x","value@type":"Decimal"}""")]
+    [DataRow("""{"PartitionKey":"p","RowKey":"r","value":{"nested":1}}""")]
+    [DataRow("""{"PartitionKey":"p","RowKey":"r","value":[1,2]}""")]
+    [DataRow("""{"PartitionKey":"p","RowKey":"r","value":99999999999999999999}""")]
+    [DataRow("""{"PartitionKey":"p","RowKey":"r","value":1e999}""")]
+    [DataRow("""{"PartitionKey":"p","RowKey":"r","value":"abc","value@type":"Double"}""")]
+    public async Task TestImportRejectsUnsupportedValues(string line)
+    {
+        InvalidDataException exception = await Assert.ThrowsExceptionAsync<InvalidDataException>(() => ImportAsync(line));
+
+        StringAssert.Contains(exception.Message, "'value'");
+        Assert.AreEqual(0, _tableClient.Query<TableEntity>().Count());
+    }
+
+    [TestMethod]
+    public async Task TestImportSplitsLargeBatchesBySize()
+    {
+        // Close to the maximum property size. The base64 bytes and the raw umlauts take up to six bytes per
+        // character in the request, so 100 rows are far over the limit of 4 MiB per transaction.
+        byte[] binary = new byte[60_000];
+        Array.Fill(binary, (byte)0xFB);
+        string umlauts = new('ü', 30_000);
+
+        StringBuilder builder = new();
+        for (int i = 0; i < 100; i++)
+        {
+            string value = i % 2 == 0 ? umlauts : Convert.ToBase64String(binary);
+            string type = i % 2 == 0 ? "String" : "Binary";
+            builder.AppendLine($$"""{"PartitionKey":"partition","RowKey":"row-{{i:000}}","value":"{{value}}","value@type":"{{type}}"}""");
+        }
+
+        await ImportAsync(builder.ToString());
+
+        List<TableEntity> rows = await _tableClient.GetAllEntitiesAsync<TableEntity>();
+        Assert.AreEqual(100, rows.Count);
+        Assert.AreEqual(umlauts, rows[0].GetString("value"));
+        CollectionAssert.AreEqual(binary, rows[1].GetBinary("value"));
+    }
+
+    [TestMethod]
+    public async Task TestImportCanBeRepeatedWithUpsert()
+    {
+        StringBuilder builder = new();
+        for (int i = 0; i < 150; i++)
+        {
+            builder.AppendLine($$"""{"PartitionKey":"partition","RowKey":"row-{{i:000}}","value":{{i}},"value@type":"Int32"}""");
+        }
+        string json = builder.ToString();
+
+        // leaves the first 120 rows behind, like an import that was interrupted
+        await ImportAsync(string.Join('\n', json.Split('\n').Take(120)));
+        await Assert.ThrowsExceptionAsync<TableTransactionFailedException>(() => ImportAsync(json));
+
+        await ImportAsync(json, TableTransactionActionType.UpsertReplace);
+
+        List<TableEntity> rows = await _tableClient.GetAllEntitiesAsync<TableEntity>();
+        Assert.AreEqual(150, rows.Count);
+    }
+
+    [TestMethod]
+    [DataRow(TableTransactionActionType.UpsertReplace, false)]
+    [DataRow(TableTransactionActionType.UpsertMerge, true)]
+    [DataRow(TableTransactionActionType.UpdateReplace, false)]
+    [DataRow(TableTransactionActionType.UpdateMerge, true)]
+    public async Task TestImportActionTypes(TableTransactionActionType actionType, bool keepsOtherProperties)
+    {
+        _tableClient.AddEntity(new TableEntity("partition", "row") { { "value", 0 }, { "other", "existing" } });
+
+        // the last of several lines for the same row wins
+        await ImportAsync("""
+            {"PartitionKey":"partition","RowKey":"row","value":1}
+            {"PartitionKey":"partition","RowKey":"row","value":2}
+            """, actionType);
+
+        TableEntity entity = (await _tableClient.GetEntityAsync<TableEntity>("partition", "row")).Value;
+        Assert.AreEqual(2, entity["value"]);
+        Assert.AreEqual(keepsOtherProperties, entity.ContainsKey("other"));
+    }
+
+    [TestMethod]
+    public async Task TestImportRejectsDeleteAction()
+    {
+        await Assert.ThrowsExceptionAsync<ArgumentOutOfRangeException>(() => ImportAsync("""{"PartitionKey":"p","RowKey":"r"}""", TableTransactionActionType.Delete));
+    }
+
+    [TestMethod]
+    public async Task TestImportReadsDatesWithoutOffsetAsUtc()
+    {
+        // only fails for a local time zone other than UTC, e.g. when run with TZ=America/New_York
+        await ImportAsync("""{"PartitionKey":"partition","RowKey":"row","local":"2026-06-01T08:00:00","local@type":"DateTime","offset":"2026-06-01T08:00:00+02:00","offset@type":"DateTime"}""");
+
+        TableEntity entity = (await _tableClient.GetEntityAsync<TableEntity>("partition", "row")).Value;
+        Assert.AreEqual(new DateTimeOffset(2026, 6, 1, 8, 0, 0, TimeSpan.Zero), entity["local"]);
+        Assert.AreEqual(new DateTimeOffset(2026, 6, 1, 6, 0, 0, TimeSpan.Zero), entity["offset"]);
+    }
+
+    private async Task ImportAsync(string json, TableTransactionActionType? actionType = null)
+    {
+        using StringReader reader = new(json);
+        if (actionType is null)
+        {
+            await _tableClient.ImportJSONAsync(reader);
+        }
+        else
+        {
+            await _tableClient.ImportJSONAsync(reader, actionType.Value);
+        }
+    }
+
     private static JsonObject ParseLine(string[] lines, string rowKey)
     {
         foreach (string line in lines)

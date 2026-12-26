@@ -15,7 +15,9 @@ If you use this code for backups, please test both export and import functionali
 
 ## JSON Export / Import
 
-Each row is written as a single self-describing JSON object, one per line (NDJSON). Unlike CSV, a fixed column list is not required up front: every row simply serializes the properties it has, so tables with heterogeneous entities export without a schema-discovery pass. `Int32`, `Int64`, and `Double` properties are written as native JSON numbers, and `Boolean` as a native JSON boolean. Property types JSON cannot represent unambiguously (`DateTime`, `Guid`, `Binary`) are written as strings. Every property is written alongside a sibling `PropertyName@type` field carrying its .NET type name, mirroring the CSV package's convention, so the importer can restore the exact original type without guessing from the JSON value's shape.
+Each row is written as a single self-describing JSON object, one per line (NDJSON). Unlike CSV, a fixed column list is not required up front: every row simply serializes the properties it has, so tables with heterogeneous entities export without a schema-discovery pass. `Int32`, `Int64`, and `Double` properties are written as native JSON numbers, and `Boolean` as a native JSON boolean. JSON has no `NaN` or infinite numbers, so such `Double` values are written as the strings `NaN`, `Infinity` and `-Infinity`. Property types JSON cannot represent unambiguously (`DateTime`, `Guid`, `Binary`) are written as strings. Every property is written alongside a sibling `PropertyName@type` field carrying its .NET type name, mirroring the CSV package's convention, so the importer can restore the exact original type without guessing from the JSON value's shape.
+
+Files from other tools can be imported too. If a property has no `@type` field, its type is derived from the JSON value: strings become `String`, booleans `Boolean`, and numbers `Int32`, `Int64` or `Double`. Type names may have an `Edm.` prefix, and dates without an offset are read as UTC.
 
 ```csharp
 using Azure.Data.Tables;
@@ -43,5 +45,7 @@ await tableClient.ExportJSONAsync(blobWriter);
 using StreamReader reader = new("test.ndjson");
 await tableClient.ImportJSONAsync(reader);
 ```
+
+By default the import fails if a row already exists. To repeat an interrupted import, or to import into a table that already contains some of the rows, pass an upsert action: `await tableClient.ImportJSONAsync(reader, TableTransactionActionType.UpsertReplace);`.
 
 `ExportJSONAsync(writer)` streams rows as it queries the table, so it never buffers more than one entity at a time. `ExportJSONInMemoryAsync(writer)` queries the table once but buffers every entity before writing and should only be used when the table fits comfortably in memory.
